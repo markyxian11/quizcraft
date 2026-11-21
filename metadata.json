@@ -1,0 +1,6 @@
+{
+  "name": "QuizCraft",
+  "description": "Interactive quiz creator for teachers and students with multiple-choice assessments, automatic scoring, leaderboards, and performance analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
