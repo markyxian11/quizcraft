@@ -10,31 +10,22 @@ import type {
   UserRole,
 } from '../types.ts';
 
-const TOKEN_STORAGE_KEY = 'quizcraft_session_token';
+let memoryToken: string | null = null;
 
 export function getStoredToken(): string | null {
-  try {
-    return sessionStorage.getItem(TOKEN_STORAGE_KEY);
-  } catch {
-    return null;
-  }
+  return memoryToken;
 }
 
 export function setStoredToken(token: string | null): void {
-  try {
-    if (token) {
-      sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
-    } else {
-      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage failures in restricted contexts
-  }
+  memoryToken = token;
 }
 
 async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   const token = getStoredToken();
   const headers = new Headers(options.headers);
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'QuizCraft');
+  }
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
