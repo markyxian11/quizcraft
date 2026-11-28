@@ -31,8 +31,7 @@ dotenv.config();
 const PORT = 3000;
 const SESSION_COOKIE = 'qc_session';
 const SESSION_SECRET =
-  process.env.SESSION_SECRET ||
-  crypto.createHash('sha256').update(process.cwd() + 'quizcraft_session_key_v1').digest('hex');
+  process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
 const VALID_SUBJECTS: QuizSubject[] = [
   'Information Technology',
@@ -106,28 +105,60 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
   return out;
 }
 
-function getRequestUser(req: express.Request): StoredUser | null {
+async function getRequestUser(req: express.Request): Promise<StoredUser | null> {
   const authHeader = req.headers.authorization;
   let token: string | undefined;
+  let usedCookie = false;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     token = authHeader.slice(7).trim();
   }
   if (!token) {
     const cookies = parseCookies(req.headers.cookie);
     token = cookies[SESSION_COOKIE];
+    usedCookie = Boolean(token);
+  }
+  if (usedCookie && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    const hasCustomHeader = Boolean(req.headers['x-requested-with']);
+    const origin = req.headers.origin;
+    const host = req.headers['x-forwarded-host'] || req.headers.host;
+    let sameOrigin = false;
+    if (origin && host) {
+      try {
+        sameOrigin = new URL(origin).host === String(host);
+      } catch {
+        sameOrigin = false;
+      }
+    }
+    if (!hasCustomHeader && !sameOrigin) {
+      return null;
+    }
   }
   const userId = verifyToken(token);
   if (!userId) return null;
-  return store.findUserById(userId) ?? null;
+  return (await store.findUserById(userId)) ?? null;
 }
 
-function setSessionCookie(res: express.Response, token: string): void {
-  res.cookie(SESSION_COOKIE, token, {
-    httpOnly: true,
-    sameSite: 'lax',
-    path: '/',
-    maxAge: 7 * 24 * 60 * 60 * 1000,
-  });
+function setSessionCookie(
+  req: express.Request,
+  res: express.Response,
+  token: string
+): void {
+  const isHttps =
+    req.secure || req.headers['x-forwarded-proto'] === 'https';
+  const maxAgeSeconds = 7 * 24 * 60 * 60;
+  if (isHttps) {
+    res.setHeader(
+      'Set-Cookie',
+      `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; Secure; SameSite=None; Partitioned`
+    );
+  } else {
+    res.cookie(SESSION_COOKIE, token, {
+      httpOnly: true,
+      sameSite: 'lax',
+      path: '/',
+      maxAge: maxAgeSeconds * 1000,
+    });
+  }
 }
 
 function toQuizSummary(quiz: StoredQuiz, allAttempts: QuizAttempt[]): QuizSummary {
@@ -158,8 +189,12 @@ function toQuizSummary(quiz: StoredQuiz, allAttempts: QuizAttempt[]): QuizSummar
   };
 }
 
-function buildQuizLeaderboard(quizId: string, roleFilter: string): LeaderboardEntry[] {
-  const attempts = store.getAttempts().filter((a) => {
+async function buildQuizLeaderboard(
+  quizId: string,
+  roleFilter: string
+): Promise<LeaderboardEntry[]> {
+  const allAttempts = await store.getAttempts();
+  const attempts = allAttempts.filter((a) => {
     if (a.quizId !== quizId) return false;
     if (roleFilter === 'student' || roleFilter === 'teacher') {
       return a.userRole === roleFilter;
@@ -201,8 +236,9 @@ function buildQuizLeaderboard(quizId: string, roleFilter: string): LeaderboardEn
   }));
 }
 
-function buildGlobalLeaderboard(roleFilter: string): LeaderboardEntry[] {
-  const attempts = store.getAttempts().filter((a) => {
+async function buildGlobalLeaderboard(roleFilter: string): Promise<LeaderboardEntry[]> {
+  const allAttempts = await store.getAttempts();
+  const attempts = allAttempts.filter((a) => {
     if (roleFilter === 'student' || roleFilter === 'teacher') {
       return a.userRole === roleFilter;
     }
@@ -391,12 +427,16 @@ function validateQuizPayload(body: unknown): {
 }
 
 async function startServer() {
+  await store.connect();
+  console.log(`Connected to ${store.modeLabel}`);
+
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '15mb' }));
 
   // Auth routes
-  app.get('/api/auth/me', (req, res) => {
-    const user = getRequestUser(req);
+  app.get('/api/auth/me', async (req, res) => {
+    const user = await getRequestUser(req);
     if (!user) {
       res.json({ user: null });
       return;
@@ -404,7 +444,7 @@ async function startServer() {
     res.json({ user: sanitizeUser(user) });
   });
 
-  app.post('/api/auth/register', (req, res) => {
+  app.post('/api/auth/register', async (req, res) => {
     const { name, email, password, role } = req.body ?? {};
     if (typeof name !== 'string' || name.trim().length < 2) {
       res.status(400).json({ error: 'Please enter your full name (at least 2 characters).' });
@@ -419,36 +459,36 @@ async function startServer() {
       return;
     }
     const cleanRole: UserRole = role === 'teacher' ? 'teacher' : 'student';
-    if (store.findUserByEmail(email)) {
+    if (await store.findUserByEmail(email)) {
       res.status(409).json({ error: 'An account with this email already exists.' });
       return;
     }
 
-    const user = store.createUser({
+    const user = await store.createUser({
       name,
       email,
       password,
       role: cleanRole,
     });
     const token = signToken(user.id);
-    setSessionCookie(res, token);
+    setSessionCookie(req, res, token);
     res.status(201).json({ user: sanitizeUser(user), token });
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     const { email, password, demoRole } = req.body ?? {};
 
     let user: StoredUser | undefined;
     if (demoRole === 'teacher') {
-      user = store.findUserByEmail('elena.rostova@quizcraft.edu');
+      user = await store.findUserByEmail('elena.rostova@quizcraft.edu');
     } else if (demoRole === 'student') {
-      user = store.findUserByEmail('maya.lin@quizcraft.edu');
+      user = await store.findUserByEmail('maya.lin@quizcraft.edu');
     } else {
       if (typeof email !== 'string' || typeof password !== 'string') {
         res.status(400).json({ error: 'Email and password are required.' });
         return;
       }
-      const candidate = store.findUserByEmail(email);
+      const candidate = await store.findUserByEmail(email);
       if (!candidate || !verifyPassword(password, candidate.passwordHash, candidate.passwordSalt)) {
         res.status(401).json({ error: 'Invalid email or password.' });
         return;
@@ -462,22 +502,30 @@ async function startServer() {
     }
 
     const token = signToken(user.id);
-    setSessionCookie(res, token);
+    setSessionCookie(req, res, token);
     res.json({ user: sanitizeUser(user), token });
   });
 
-  app.post('/api/auth/logout', (_req, res) => {
-    res.clearCookie(SESSION_COOKIE, { path: '/' });
+  app.post('/api/auth/logout', (req, res) => {
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+    if (isHttps) {
+      res.setHeader(
+        'Set-Cookie',
+        `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`
+      );
+    } else {
+      res.clearCookie(SESSION_COOKIE, { path: '/' });
+    }
     res.json({ ok: true });
   });
 
   // Require auth middleware for app functionality
-  function requireAuth(
+  async function requireAuth(
     req: express.Request,
     res: express.Response,
     next: express.NextFunction
   ) {
-    const user = getRequestUser(req);
+    const user = await getRequestUser(req);
     if (!user) {
       res.status(401).json({ error: 'Please sign in to continue.' });
       return;
@@ -486,16 +534,35 @@ async function startServer() {
     next();
   }
 
+  // User count & directory routes
+  app.get('/api/users/count', requireAuth, async (_req, res) => {
+    const counts = await store.getUserCounts();
+    res.json(counts);
+  });
+
+  app.get('/api/users', requireAuth, async (req, res) => {
+    const user = (req as express.Request & { authUser: StoredUser }).authUser;
+    if (user.role !== 'teacher') {
+      res.status(403).json({ error: 'Only teachers can view the user directory.' });
+      return;
+    }
+    const users = await store.getUsers();
+    const sanitized = users.map(sanitizeUser);
+    res.json({ count: sanitized.length, users: sanitized });
+  });
+
   // Quiz list
-  app.get('/api/quizzes', requireAuth, (req, res) => {
+  app.get('/api/quizzes', requireAuth, async (req, res) => {
     const user = (req as express.Request & { authUser: StoredUser }).authUser;
     const subjectFilter = typeof req.query.subject === 'string' ? req.query.subject : 'All';
     const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
     const mineOnly = req.query.mine === 'true';
 
-    const allAttempts = store.getAttempts();
-    const visible = store
-      .getQuizzes()
+    const [allAttempts, allQuizzes] = await Promise.all([
+      store.getAttempts(),
+      store.getQuizzes(),
+    ]);
+    const visible = allQuizzes
       .filter((q) => q.published || q.authorId === user.id)
       .filter((q) => (!mineOnly ? true : q.authorId === user.id))
       .filter((q) => (subjectFilter === 'All' ? true : q.subject === subjectFilter))
@@ -514,9 +581,9 @@ async function startServer() {
   });
 
   // Quiz detail
-  app.get('/api/quizzes/:id', requireAuth, (req, res) => {
+  app.get('/api/quizzes/:id', requireAuth, async (req, res) => {
     const user = (req as express.Request & { authUser: StoredUser }).authUser;
-    const quiz = store.findQuizById(String(req.params.id));
+    const quiz = await store.findQuizById(String(req.params.id));
     if (!quiz) {
       res.status(404).json({ error: 'Quiz not found.' });
       return;
@@ -528,7 +595,7 @@ async function startServer() {
 
     const canEdit = quiz.authorId === user.id;
     const includeAnswers = req.query.mode === 'edit' && canEdit;
-    const summary = toQuizSummary(quiz, store.getAttempts());
+    const summary = toQuizSummary(quiz, await store.getAttempts());
 
     const detail: QuizDetail = {
       ...summary,
@@ -547,7 +614,7 @@ async function startServer() {
   });
 
   // Create quiz
-  app.post('/api/quizzes', requireAuth, (req, res) => {
+  app.post('/api/quizzes', requireAuth, async (req, res) => {
     const user = (req as express.Request & { authUser: StoredUser }).authUser;
     const parsed = validateQuizPayload(req.body);
     if (parsed.error || !parsed.data) {
@@ -578,8 +645,8 @@ async function startServer() {
       })),
     };
 
-    store.createQuiz(quiz);
-    res.status(201).json({ quiz: toQuizSummary(quiz, store.getAttempts()) });
+    await store.createQuiz(quiz);
+    res.status(201).json({ quiz: toQuizSummary(quiz, await store.getAttempts()) });
   });
 
   // Scan uploaded study module or quiz document and generate multiple-choice questions
@@ -910,9 +977,9 @@ Analyze the uploaded file ("${fileName}").
   });
 
   // Update quiz
-  app.put('/api/quizzes/:id', requireAuth, (req, res) => {
+  app.put('/api/quizzes/:id', requireAuth, async (req, res) => {
     const user = (req as express.Request & { authUser: StoredUser }).authUser;
-    const existing = store.findQuizById(String(req.params.id));
+    const existing = await store.findQuizById(String(req.params.id));
     if (!existing) {
       res.status(404).json({ error: 'Quiz not found.' });
       return;
@@ -946,14 +1013,14 @@ Analyze the uploaded file ("${fileName}").
       })),
     };
 
-    store.updateQuiz(updated);
-    res.json({ quiz: toQuizSummary(updated, store.getAttempts()) });
+    await store.updateQuiz(updated);
+    res.json({ quiz: toQuizSummary(updated, await store.getAttempts()) });
   });
 
   // Delete quiz
-  app.delete('/api/quizzes/:id', requireAuth, (req, res) => {
+  app.delete('/api/quizzes/:id', requireAuth, async (req, res) => {
     const user = (req as express.Request & { authUser: StoredUser }).authUser;
-    const existing = store.findQuizById(String(req.params.id));
+    const existing = await store.findQuizById(String(req.params.id));
     if (!existing) {
       res.status(404).json({ error: 'Quiz not found.' });
       return;
@@ -962,14 +1029,14 @@ Analyze the uploaded file ("${fileName}").
       res.status(403).json({ error: 'Only the quiz creator can delete this quiz.' });
       return;
     }
-    store.deleteQuiz(existing.id);
+    await store.deleteQuiz(existing.id);
     res.json({ ok: true });
   });
 
   // Submit quiz attempt for automatic server-side scoring
-  app.post('/api/quizzes/:id/submit', requireAuth, (req, res) => {
+  app.post('/api/quizzes/:id/submit', requireAuth, async (req, res) => {
     const user = (req as express.Request & { authUser: StoredUser }).authUser;
-    const quiz = store.findQuizById(String(req.params.id));
+    const quiz = await store.findQuizById(String(req.params.id));
     if (!quiz) {
       res.status(404).json({ error: 'Quiz not found.' });
       return;
@@ -1010,9 +1077,9 @@ Analyze the uploaded file ("${fileName}").
       results: evaluated.results,
     };
 
-    store.addAttempt(attempt);
+    await store.addAttempt(attempt);
 
-    const quizLeaderboard = buildQuizLeaderboard(quiz.id, 'all');
+    const quizLeaderboard = await buildQuizLeaderboard(quiz.id, 'all');
     const rankIndex = quizLeaderboard.findIndex((entry) => entry.userId === user.id);
 
     res.status(201).json({
@@ -1023,14 +1090,14 @@ Analyze the uploaded file ("${fileName}").
   });
 
   // Get attempt review
-  app.get('/api/attempts/:id', requireAuth, (req, res) => {
+  app.get('/api/attempts/:id', requireAuth, async (req, res) => {
     const user = (req as express.Request & { authUser: StoredUser }).authUser;
-    const attempt = store.findAttemptById(String(req.params.id));
+    const attempt = await store.findAttemptById(String(req.params.id));
     if (!attempt) {
       res.status(404).json({ error: 'Attempt not found.' });
       return;
     }
-    const quiz = store.findQuizById(attempt.quizId);
+    const quiz = await store.findQuizById(attempt.quizId);
     const isAuthor = quiz?.authorId === user.id;
     if (attempt.userId !== user.id && user.role !== 'teacher' && !isAuthor) {
       res.status(403).json({ error: 'You do not have access to this attempt.' });
@@ -1040,17 +1107,18 @@ Analyze the uploaded file ("${fileName}").
   });
 
   // Leaderboard endpoint
-  app.get('/api/leaderboard', requireAuth, (req, res) => {
+  app.get('/api/leaderboard', requireAuth, async (req, res) => {
     const quizId = typeof req.query.quizId === 'string' ? req.query.quizId : 'all';
     const roleFilter = typeof req.query.role === 'string' ? req.query.role : 'all';
 
-    const entries =
+    const [entries, allQuizzes] = await Promise.all([
       quizId === 'all'
         ? buildGlobalLeaderboard(roleFilter)
-        : buildQuizLeaderboard(quizId, roleFilter);
+        : buildQuizLeaderboard(quizId, roleFilter),
+      store.getQuizzes(),
+    ]);
 
-    const quizzes = store
-      .getQuizzes()
+    const quizzes = allQuizzes
       .filter((q) => q.published)
       .map((q) => ({ id: q.id, title: q.title, subject: q.subject }));
 
@@ -1058,14 +1126,16 @@ Analyze the uploaded file ("${fileName}").
   });
 
   // Performance Analytics endpoint
-  app.get('/api/analytics', requireAuth, (req, res) => {
+  app.get('/api/analytics', requireAuth, async (req, res) => {
     const user = (req as express.Request & { authUser: StoredUser }).authUser;
     const requestedScope = req.query.scope === 'class' ? 'class' : 'personal';
     const selectedQuizId =
       typeof req.query.quizId === 'string' ? req.query.quizId : '';
 
-    const allAttempts = store.getAttempts();
-    const allQuizzes = store.getQuizzes();
+    const [allAttempts, allQuizzes] = await Promise.all([
+      store.getAttempts(),
+      store.getQuizzes(),
+    ]);
 
     const scopedAttempts =
       requestedScope === 'class'
@@ -1221,12 +1291,21 @@ Analyze the uploaded file ("${fileName}").
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`QuizCraft server listening on http://localhost:${PORT}`);
   });
+
+  const shutdown = async () => {
+    server.close();
+    await store.close();
+    process.exit(0);
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 }
 
-startServer().catch((err) => {
+startServer().catch(async (err) => {
   console.error('Failed to start QuizCraft server:', err);
+  await store.close().catch(() => {});
   process.exit(1);
 });

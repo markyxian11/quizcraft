@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { MongoClient, type Collection, type Db } from 'mongodb';
+import { MongoMemoryServer } from 'mongodb-memory-server';
 import type {
   QuestionResult,
   QuizAttempt,
@@ -35,17 +36,14 @@ export interface StoredQuiz {
   questions: StoredQuestion[];
 }
 
-interface LegacyJsonSchema {
-  users?: StoredUser[];
-  quizzes?: StoredQuiz[];
-  attempts?: QuizAttempt[];
-}
-
 const DATA_DIR = path.resolve(process.cwd(), 'data');
-const SQLITE_DB_PATH = path.join(DATA_DIR, 'quizcraft.db');
-const LEGACY_JSON_PATH = path.join(DATA_DIR, 'quizcraft.json');
+const MONGO_DATA_DIR = path.join(DATA_DIR, 'mongodb');
+const LEGACY_SQLITE_PATH = path.join(DATA_DIR, 'quizcraft.db');
 
-export function hashPassword(password: string, existingSalt?: string): { hash: string; salt: string } {
+export function hashPassword(
+  password: string,
+  existingSalt?: string
+): { hash: string; salt: string } {
   const salt = existingSalt ?? crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');
   return { hash: derived, salt };
@@ -214,8 +212,7 @@ function buildSeedData(): {
         },
         {
           id: 'q_net_4',
-          prompt:
-            'What is the key reliability advantage of TCP compared to UDP?',
+          prompt: 'What is the key reliability advantage of TCP compared to UDP?',
           options: [
             'Lower header overhead with connectionless datagrams',
             'Ordered delivery, acknowledgments, and retransmission of lost packets',
@@ -284,8 +281,7 @@ function buildSeedData(): {
         },
         {
           id: 'q_sec_3',
-          prompt:
-            'In the CIA Triad of Information Security, what does "Integrity" guarantee?',
+          prompt: 'In the CIA Triad of Information Security, what does "Integrity" guarantee?',
           options: [
             'Systems stay online 99.99% of the year',
             'Data has not been altered or tampered with in an unauthorized manner',
@@ -299,8 +295,7 @@ function buildSeedData(): {
         },
         {
           id: 'q_sec_4',
-          prompt:
-            'What does the Principle of Least Privilege require when configuring IT roles?',
+          prompt: 'What does the Principle of Least Privilege require when configuring IT roles?',
           options: [
             'Every employee starts with administrator rights until audited',
             'Users and services receive only the minimum permissions needed to perform their task',
@@ -365,8 +360,7 @@ function buildSeedData(): {
         },
         {
           id: 'q_db_3',
-          prompt:
-            'In ACID transactions, what does "Atomicity" ensure?',
+          prompt: 'In ACID transactions, what does "Atomicity" ensure?',
           options: [
             'All operations in a transaction succeed together or roll back completely as a single unit',
             'Queries run across multiple CPU cores simultaneously',
@@ -380,8 +374,7 @@ function buildSeedData(): {
         },
         {
           id: 'q_db_4',
-          prompt:
-            'When is adding a B-Tree index to a database column most beneficial?',
+          prompt: 'When is adding a B-Tree index to a database column most beneficial?',
           options: [
             'When the column is frequently used in WHERE filters, JOIN predicates, or ORDER BY clauses',
             'When the table only has 5 rows total',
@@ -658,8 +651,7 @@ function buildSeedData(): {
         },
         {
           id: 'q_mh_3',
-          prompt:
-            'What empirical method did Francis Bacon champion in Novum Organum (1620)?',
+          prompt: 'What empirical method did Francis Bacon champion in Novum Organum (1620)?',
           options: [
             'Pure deductive syllogism without observation',
             'Inductive reasoning grounded in systematic experimentation',
@@ -832,354 +824,244 @@ function buildSeedData(): {
 }
 
 export class QuizCraftStore {
-  private db: DatabaseSync;
+  private client: MongoClient | null = null;
+  private memoryServer: MongoMemoryServer | null = null;
+  private db: Db | null = null;
+  private usersCol!: Collection<StoredUser>;
+  private quizzesCol!: Collection<StoredQuiz>;
+  private attemptsCol!: Collection<QuizAttempt>;
+  public modeLabel = 'MongoDB';
 
-  constructor() {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    this.db = new DatabaseSync(SQLITE_DB_PATH);
-    this.db.exec('PRAGMA foreign_keys = ON;');
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.createSchema();
-    this.initializeAndMigrate();
+  async connect(): Promise<void> {
+    let uri = (process.env.MONGODB_URI ?? '').trim();
+    const dbName = (process.env.MONGODB_DB_NAME ?? 'quizcraft').trim() || 'quizcraft';
+
+    if (!uri) {
+      fs.mkdirSync(MONGO_DATA_DIR, { recursive: true });
+      this.memoryServer = await MongoMemoryServer.create({
+        instance: {
+          dbPath: MONGO_DATA_DIR,
+          storageEngine: 'wiredTiger',
+        },
+      });
+      uri = this.memoryServer.getUri();
+      this.modeLabel = 'Local MongoDB (WiredTiger persistent store)';
+    } else {
+      this.modeLabel = 'Configured MongoDB URI';
+    }
+
+    this.client = new MongoClient(uri);
+    await this.client.connect();
+    this.db = this.client.db(dbName);
+
+    this.usersCol = this.db.collection<StoredUser>('users');
+    this.quizzesCol = this.db.collection<StoredQuiz>('quizzes');
+    this.attemptsCol = this.db.collection<QuizAttempt>('attempts');
+
+    await Promise.all([
+      this.usersCol.createIndex({ id: 1 }, { unique: true }),
+      this.usersCol.createIndex({ email: 1 }, { unique: true }),
+      this.quizzesCol.createIndex({ id: 1 }, { unique: true }),
+      this.quizzesCol.createIndex({ subject: 1 }),
+      this.quizzesCol.createIndex({ authorId: 1 }),
+      this.attemptsCol.createIndex({ id: 1 }, { unique: true }),
+      this.attemptsCol.createIndex({ quizId: 1 }),
+      this.attemptsCol.createIndex({ userId: 1 }),
+    ]);
+
+    await this.migrateFromLegacySqliteIfEmpty();
+    await this.ensureSeedData();
   }
 
-  private createSchema(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS users (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        email TEXT UNIQUE NOT NULL,
-        role TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        password_hash TEXT NOT NULL,
-        password_salt TEXT NOT NULL
-      );
+  private async migrateFromLegacySqliteIfEmpty(): Promise<void> {
+    const existingUsers = await this.usersCol.countDocuments();
+    if (existingUsers > 0 || !fs.existsSync(LEGACY_SQLITE_PATH)) return;
 
-      CREATE TABLE IF NOT EXISTS quizzes (
-        id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        description TEXT NOT NULL,
-        subject TEXT NOT NULL,
-        author_id TEXT NOT NULL,
-        author_name TEXT NOT NULL,
-        author_role TEXT NOT NULL,
-        time_limit_minutes INTEGER NOT NULL,
-        published INTEGER NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
+    try {
+      const { DatabaseSync } = await import('node:sqlite');
+      const sqlite = new DatabaseSync(LEGACY_SQLITE_PATH, { readOnly: true });
 
-      CREATE TABLE IF NOT EXISTS questions (
-        id TEXT PRIMARY KEY,
-        quiz_id TEXT NOT NULL,
-        sort_order INTEGER NOT NULL,
-        prompt TEXT NOT NULL,
-        options_json TEXT NOT NULL,
-        correct_index INTEGER NOT NULL,
-        points INTEGER NOT NULL,
-        explanation TEXT NOT NULL,
-        FOREIGN KEY (quiz_id) REFERENCES quizzes(id) ON DELETE CASCADE
-      );
+      const userRows = sqlite.prepare('SELECT * FROM users').all() as Record<string, unknown>[];
+      const quizRows = sqlite.prepare('SELECT * FROM quizzes').all() as Record<string, unknown>[];
+      const questionRows = sqlite
+        .prepare('SELECT * FROM questions ORDER BY sort_order ASC')
+        .all() as Record<string, unknown>[];
+      const attemptRows = sqlite
+        .prepare('SELECT * FROM attempts')
+        .all() as Record<string, unknown>[];
 
-      CREATE TABLE IF NOT EXISTS attempts (
-        id TEXT PRIMARY KEY,
-        quiz_id TEXT NOT NULL,
-        quiz_title TEXT NOT NULL,
-        subject TEXT NOT NULL,
-        user_id TEXT NOT NULL,
-        user_name TEXT NOT NULL,
-        user_role TEXT NOT NULL,
-        score INTEGER NOT NULL,
-        max_score INTEGER NOT NULL,
-        percentage INTEGER NOT NULL,
-        correct_count INTEGER NOT NULL,
-        total_questions INTEGER NOT NULL,
-        time_taken_seconds INTEGER NOT NULL,
-        completed_at TEXT NOT NULL,
-        answers_json TEXT NOT NULL,
-        results_json TEXT NOT NULL,
-        FOREIGN KEY (quiz_id) REFERENCES quizzes(id) ON DELETE CASCADE
-      );
+      sqlite.close();
 
-      CREATE INDEX IF NOT EXISTS idx_questions_quiz ON questions(quiz_id, sort_order);
-      CREATE INDEX IF NOT EXISTS idx_attempts_quiz ON attempts(quiz_id);
-      CREATE INDEX IF NOT EXISTS idx_attempts_user ON attempts(user_id);
-    `);
+      for (const row of userRows) {
+        await this.usersCol.updateOne(
+          { id: String(row.id) },
+          {
+            $setOnInsert: {
+              id: String(row.id),
+              name: String(row.name),
+              email: String(row.email).toLowerCase(),
+              role: row.role === 'teacher' ? 'teacher' : 'student',
+              createdAt: String(row.created_at),
+              passwordHash: String(row.password_hash),
+              passwordSalt: String(row.password_salt),
+            },
+          },
+          { upsert: true }
+        );
+      }
+
+      const questionsByQuiz = new Map<string, StoredQuestion[]>();
+      for (const qRow of questionRows) {
+        const qId = String(qRow.quiz_id);
+        const list = questionsByQuiz.get(qId) ?? [];
+        list.push({
+          id: String(qRow.id),
+          prompt: String(qRow.prompt),
+          options: JSON.parse(String(qRow.options_json)) as string[],
+          correctIndex: Number(qRow.correct_index),
+          points: Number(qRow.points),
+          explanation: String(qRow.explanation ?? ''),
+        });
+        questionsByQuiz.set(qId, list);
+      }
+
+      for (const row of quizRows) {
+        const id = String(row.id);
+        await this.quizzesCol.updateOne(
+          { id },
+          {
+            $setOnInsert: {
+              id,
+              title: String(row.title),
+              description: String(row.description),
+              subject: String(row.subject) as QuizSubject,
+              authorId: String(row.author_id),
+              authorName: String(row.author_name),
+              authorRole: row.author_role === 'teacher' ? 'teacher' : 'student',
+              timeLimitMinutes: Number(row.time_limit_minutes),
+              published: Boolean(row.published),
+              createdAt: String(row.created_at),
+              updatedAt: String(row.updated_at),
+              questions: questionsByQuiz.get(id) ?? [],
+            },
+          },
+          { upsert: true }
+        );
+      }
+
+      for (const row of attemptRows) {
+        await this.attemptsCol.updateOne(
+          { id: String(row.id) },
+          {
+            $setOnInsert: {
+              id: String(row.id),
+              quizId: String(row.quiz_id),
+              quizTitle: String(row.quiz_title),
+              subject: String(row.subject) as QuizSubject,
+              userId: String(row.user_id),
+              userName: String(row.user_name),
+              userRole: row.user_role === 'teacher' ? 'teacher' : 'student',
+              score: Number(row.score),
+              maxScore: Number(row.max_score),
+              percentage: Number(row.percentage),
+              correctCount: Number(row.correct_count),
+              totalQuestions: Number(row.total_questions),
+              timeTakenSeconds: Number(row.time_taken_seconds),
+              completedAt: String(row.completed_at),
+              answers: JSON.parse(String(row.answers_json)) as (number | null)[],
+              results: JSON.parse(String(row.results_json)) as QuestionResult[],
+            },
+          },
+          { upsert: true }
+        );
+      }
+    } catch {
+      // Skip legacy SQLite migration if unavailable or unreadable
+    }
   }
 
-  private initializeAndMigrate(): void {
+  private async ensureSeedData(): Promise<void> {
     const seed = buildSeedData();
 
-    // If migrating from previous JSON file on first SQLite boot, load legacy records too
-    let legacy: LegacyJsonSchema | null = null;
-    if (fs.existsSync(LEGACY_JSON_PATH)) {
-      try {
-        legacy = JSON.parse(fs.readFileSync(LEGACY_JSON_PATH, 'utf-8')) as LegacyJsonSchema;
-      } catch {
-        legacy = null;
-      }
+    for (const user of seed.users) {
+      await this.usersCol.updateOne(
+        { id: user.id },
+        { $setOnInsert: user },
+        { upsert: true }
+      );
     }
 
-    const userCountRow = this.db.prepare('SELECT COUNT(*) AS count FROM users').get() as {
-      count: number;
-    };
+    for (const quiz of seed.quizzes) {
+      await this.quizzesCol.updateOne(
+        { id: quiz.id },
+        { $setOnInsert: quiz },
+        { upsert: true }
+      );
+    }
 
-    const insertUser = this.db.prepare(`
-      INSERT OR IGNORE INTO users (id, name, email, role, created_at, password_hash, password_salt)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    const insertQuiz = this.db.prepare(`
-      INSERT OR IGNORE INTO quizzes (
-        id, title, description, subject, author_id, author_name, author_role,
-        time_limit_minutes, published, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    const insertQuestion = this.db.prepare(`
-      INSERT OR IGNORE INTO questions (
-        id, quiz_id, sort_order, prompt, options_json, correct_index, points, explanation
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    const insertAttempt = this.db.prepare(`
-      INSERT OR IGNORE INTO attempts (
-        id, quiz_id, quiz_title, subject, user_id, user_name, user_role,
-        score, max_score, percentage, correct_count, total_questions,
-        time_taken_seconds, completed_at, answers_json, results_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    this.db.exec('BEGIN');
-    try {
-      if (userCountRow.count === 0 && legacy) {
-        for (const u of legacy.users ?? []) {
-          insertUser.run(
-            u.id,
-            u.name,
-            u.email.toLowerCase(),
-            u.role,
-            u.createdAt,
-            u.passwordHash,
-            u.passwordSalt
-          );
-        }
-        for (const q of legacy.quizzes ?? []) {
-          insertQuiz.run(
-            q.id,
-            q.title,
-            q.description,
-            q.subject,
-            q.authorId,
-            q.authorName,
-            q.authorRole,
-            q.timeLimitMinutes,
-            q.published ? 1 : 0,
-            q.createdAt,
-            q.updatedAt
-          );
-          q.questions.forEach((question, idx) => {
-            insertQuestion.run(
-              question.id,
-              q.id,
-              idx,
-              question.prompt,
-              JSON.stringify(question.options),
-              question.correctIndex,
-              question.points,
-              question.explanation ?? ''
-            );
-          });
-        }
-        for (const a of legacy.attempts ?? []) {
-          insertAttempt.run(
-            a.id,
-            a.quizId,
-            a.quizTitle,
-            a.subject,
-            a.userId,
-            a.userName,
-            a.userRole,
-            a.score,
-            a.maxScore,
-            a.percentage,
-            a.correctCount,
-            a.totalQuestions,
-            a.timeTakenSeconds,
-            a.completedAt,
-            JSON.stringify(a.answers ?? []),
-            JSON.stringify(a.results ?? [])
-          );
-        }
-      }
-
-      // Ensure baseline seed users, quizzes (including IT subjects), and attempts exist
-      for (const u of seed.users) {
-        insertUser.run(
-          u.id,
-          u.name,
-          u.email.toLowerCase(),
-          u.role,
-          u.createdAt,
-          u.passwordHash,
-          u.passwordSalt
-        );
-      }
-
-      for (const q of seed.quizzes) {
-        const existingQuiz = this.db
-          .prepare('SELECT id FROM quizzes WHERE id = ?')
-          .get(q.id);
-        if (!existingQuiz) {
-          insertQuiz.run(
-            q.id,
-            q.title,
-            q.description,
-            q.subject,
-            q.authorId,
-            q.authorName,
-            q.authorRole,
-            q.timeLimitMinutes,
-            q.published ? 1 : 0,
-            q.createdAt,
-            q.updatedAt
-          );
-          q.questions.forEach((question, idx) => {
-            insertQuestion.run(
-              question.id,
-              q.id,
-              idx,
-              question.prompt,
-              JSON.stringify(question.options),
-              question.correctIndex,
-              question.points,
-              question.explanation
-            );
-          });
-        }
-      }
-
-      for (const a of seed.attempts) {
-        insertAttempt.run(
-          a.id,
-          a.quizId,
-          a.quizTitle,
-          a.subject,
-          a.userId,
-          a.userName,
-          a.userRole,
-          a.score,
-          a.maxScore,
-          a.percentage,
-          a.correctCount,
-          a.totalQuestions,
-          a.timeTakenSeconds,
-          a.completedAt,
-          JSON.stringify(a.answers),
-          JSON.stringify(a.results ?? [])
-        );
-      }
-
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
+    for (const attempt of seed.attempts) {
+      await this.attemptsCol.updateOne(
+        { id: attempt.id },
+        { $setOnInsert: attempt },
+        { upsert: true }
+      );
     }
   }
 
-  private mapUserRow(row: Record<string, unknown>): StoredUser {
-    return {
-      id: String(row.id),
-      name: String(row.name),
-      email: String(row.email),
-      role: row.role === 'teacher' ? 'teacher' : 'student',
-      createdAt: String(row.created_at),
-      passwordHash: String(row.password_hash),
-      passwordSalt: String(row.password_salt),
-    };
+  async close(): Promise<void> {
+    if (this.client) {
+      await this.client.close();
+      this.client = null;
+    }
+    if (this.memoryServer) {
+      await this.memoryServer.stop();
+      this.memoryServer = null;
+    }
   }
 
-  private mapQuizRow(
-    row: Record<string, unknown>,
-    questions: StoredQuestion[]
-  ): StoredQuiz {
-    return {
-      id: String(row.id),
-      title: String(row.title),
-      description: String(row.description),
-      subject: String(row.subject) as QuizSubject,
-      authorId: String(row.author_id),
-      authorName: String(row.author_name),
-      authorRole: row.author_role === 'teacher' ? 'teacher' : 'student',
-      timeLimitMinutes: Number(row.time_limit_minutes),
-      published: Boolean(row.published),
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
-      questions,
-    };
+  async getUsers(): Promise<StoredUser[]> {
+    return this.usersCol
+      .find({}, { projection: { _id: 0 } })
+      .sort({ createdAt: 1 })
+      .toArray();
   }
 
-  private mapQuestionRow(row: Record<string, unknown>): StoredQuestion {
-    return {
-      id: String(row.id),
-      prompt: String(row.prompt),
-      options: JSON.parse(String(row.options_json)) as string[],
-      correctIndex: Number(row.correct_index),
-      points: Number(row.points),
-      explanation: String(row.explanation ?? ''),
-    };
+  async getUserCounts(): Promise<{
+    totalUsers: number;
+    teachers: number;
+    students: number;
+  }> {
+    const [totalUsers, teachers, students] = await Promise.all([
+      this.usersCol.countDocuments(),
+      this.usersCol.countDocuments({ role: 'teacher' }),
+      this.usersCol.countDocuments({ role: 'student' }),
+    ]);
+    return { totalUsers, teachers, students };
   }
 
-  private mapAttemptRow(row: Record<string, unknown>): QuizAttempt {
-    return {
-      id: String(row.id),
-      quizId: String(row.quiz_id),
-      quizTitle: String(row.quiz_title),
-      subject: String(row.subject) as QuizSubject,
-      userId: String(row.user_id),
-      userName: String(row.user_name),
-      userRole: row.user_role === 'teacher' ? 'teacher' : 'student',
-      score: Number(row.score),
-      maxScore: Number(row.max_score),
-      percentage: Number(row.percentage),
-      correctCount: Number(row.correct_count),
-      totalQuestions: Number(row.total_questions),
-      timeTakenSeconds: Number(row.time_taken_seconds),
-      completedAt: String(row.completed_at),
-      answers: JSON.parse(String(row.answers_json)) as (number | null)[],
-      results: JSON.parse(String(row.results_json)) as QuestionResult[],
-    };
-  }
-
-  getUsers(): StoredUser[] {
-    const rows = this.db.prepare('SELECT * FROM users ORDER BY created_at ASC').all() as Record<
-      string,
-      unknown
-    >[];
-    return rows.map((r) => this.mapUserRow(r));
-  }
-
-  findUserByEmail(email: string): StoredUser | undefined {
+  async findUserByEmail(email: string): Promise<StoredUser | undefined> {
+    if (typeof email !== 'string') return undefined;
     const normalized = email.trim().toLowerCase();
-    const row = this.db
-      .prepare('SELECT * FROM users WHERE lower(email) = ?')
-      .get(normalized) as Record<string, unknown> | undefined;
-    return row ? this.mapUserRow(row) : undefined;
+    if (!normalized) return undefined;
+    const doc = await this.usersCol.findOne(
+      { email: normalized },
+      { projection: { _id: 0 } }
+    );
+    return doc ?? undefined;
   }
 
-  findUserById(id: string): StoredUser | undefined {
-    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
-    return row ? this.mapUserRow(row) : undefined;
+  async findUserById(id: string): Promise<StoredUser | undefined> {
+    if (typeof id !== 'string' || !id) return undefined;
+    const doc = await this.usersCol.findOne({ id }, { projection: { _id: 0 } });
+    return doc ?? undefined;
   }
 
-  createUser(input: {
+  async createUser(input: {
     name: string;
     email: string;
     password: string;
     role: UserRole;
-  }): StoredUser {
+  }): Promise<StoredUser> {
     const { hash, salt } = hashPassword(input.password);
     const user: StoredUser = {
       id: `usr_${crypto.randomUUID().slice(0, 8)}`,
@@ -1190,206 +1072,58 @@ export class QuizCraftStore {
       passwordHash: hash,
       passwordSalt: salt,
     };
-
-    this.db
-      .prepare(
-        `INSERT INTO users (id, name, email, role, created_at, password_hash, password_salt)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        user.id,
-        user.name,
-        user.email,
-        user.role,
-        user.createdAt,
-        user.passwordHash,
-        user.passwordSalt
-      );
-
+    await this.usersCol.insertOne({ ...user });
     return user;
   }
 
-  getQuizzes(): StoredQuiz[] {
-    const quizRows = this.db
-      .prepare('SELECT * FROM quizzes ORDER BY created_at DESC')
-      .all() as Record<string, unknown>[];
-    const questionRows = this.db
-      .prepare('SELECT * FROM questions ORDER BY sort_order ASC')
-      .all() as Record<string, unknown>[];
-
-    const questionsByQuiz = new Map<string, StoredQuestion[]>();
-    for (const qRow of questionRows) {
-      const qId = String(qRow.quiz_id);
-      const list = questionsByQuiz.get(qId) ?? [];
-      list.push(this.mapQuestionRow(qRow));
-      questionsByQuiz.set(qId, list);
-    }
-
-    return quizRows.map((row) =>
-      this.mapQuizRow(row, questionsByQuiz.get(String(row.id)) ?? [])
-    );
+  async getQuizzes(): Promise<StoredQuiz[]> {
+    return this.quizzesCol
+      .find({}, { projection: { _id: 0 } })
+      .sort({ createdAt: -1 })
+      .toArray();
   }
 
-  findQuizById(id: string): StoredQuiz | undefined {
-    const row = this.db.prepare('SELECT * FROM quizzes WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
-    if (!row) return undefined;
-
-    const questionRows = this.db
-      .prepare('SELECT * FROM questions WHERE quiz_id = ? ORDER BY sort_order ASC')
-      .all(id) as Record<string, unknown>[];
-
-    return this.mapQuizRow(
-      row,
-      questionRows.map((q) => this.mapQuestionRow(q))
-    );
+  async findQuizById(id: string): Promise<StoredQuiz | undefined> {
+    if (typeof id !== 'string' || !id) return undefined;
+    const doc = await this.quizzesCol.findOne({ id }, { projection: { _id: 0 } });
+    return doc ?? undefined;
   }
 
-  createQuiz(quiz: StoredQuiz): StoredQuiz {
-    this.db.exec('BEGIN');
-    try {
-      this.db
-        .prepare(
-          `INSERT INTO quizzes (
-            id, title, description, subject, author_id, author_name, author_role,
-            time_limit_minutes, published, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          quiz.id,
-          quiz.title,
-          quiz.description,
-          quiz.subject,
-          quiz.authorId,
-          quiz.authorName,
-          quiz.authorRole,
-          quiz.timeLimitMinutes,
-          quiz.published ? 1 : 0,
-          quiz.createdAt,
-          quiz.updatedAt
-        );
-
-      const insertQ = this.db.prepare(
-        `INSERT INTO questions (
-          id, quiz_id, sort_order, prompt, options_json, correct_index, points, explanation
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      quiz.questions.forEach((q, idx) => {
-        insertQ.run(
-          q.id,
-          quiz.id,
-          idx,
-          q.prompt,
-          JSON.stringify(q.options),
-          q.correctIndex,
-          q.points,
-          q.explanation
-        );
-      });
-
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+  async createQuiz(quiz: StoredQuiz): Promise<StoredQuiz> {
+    await this.quizzesCol.insertOne({ ...quiz });
     return quiz;
   }
 
-  updateQuiz(quiz: StoredQuiz): StoredQuiz {
-    this.db.exec('BEGIN');
-    try {
-      this.db
-        .prepare(
-          `UPDATE quizzes
-           SET title = ?, description = ?, subject = ?, time_limit_minutes = ?,
-               published = ?, updated_at = ?
-           WHERE id = ?`
-        )
-        .run(
-          quiz.title,
-          quiz.description,
-          quiz.subject,
-          quiz.timeLimitMinutes,
-          quiz.published ? 1 : 0,
-          quiz.updatedAt,
-          quiz.id
-        );
-
-      this.db.prepare('DELETE FROM questions WHERE quiz_id = ?').run(quiz.id);
-
-      const insertQ = this.db.prepare(
-        `INSERT INTO questions (
-          id, quiz_id, sort_order, prompt, options_json, correct_index, points, explanation
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      quiz.questions.forEach((q, idx) => {
-        insertQ.run(
-          q.id,
-          quiz.id,
-          idx,
-          q.prompt,
-          JSON.stringify(q.options),
-          q.correctIndex,
-          q.points,
-          q.explanation
-        );
-      });
-
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+  async updateQuiz(quiz: StoredQuiz): Promise<StoredQuiz> {
+    await this.quizzesCol.replaceOne({ id: quiz.id }, { ...quiz });
     return quiz;
   }
 
-  deleteQuiz(id: string): boolean {
-    const result = this.db.prepare('DELETE FROM quizzes WHERE id = ?').run(id);
-    return Number(result.changes) > 0;
+  async deleteQuiz(id: string): Promise<boolean> {
+    if (typeof id !== 'string' || !id) return false;
+    const result = await this.quizzesCol.deleteOne({ id });
+    if (result.deletedCount > 0) {
+      await this.attemptsCol.deleteMany({ quizId: id });
+      return true;
+    }
+    return false;
   }
 
-  getAttempts(): QuizAttempt[] {
-    const rows = this.db
-      .prepare('SELECT * FROM attempts ORDER BY completed_at DESC')
-      .all() as Record<string, unknown>[];
-    return rows.map((r) => this.mapAttemptRow(r));
+  async getAttempts(): Promise<QuizAttempt[]> {
+    return this.attemptsCol
+      .find({}, { projection: { _id: 0 } })
+      .sort({ completedAt: -1 })
+      .toArray();
   }
 
-  findAttemptById(id: string): QuizAttempt | undefined {
-    const row = this.db.prepare('SELECT * FROM attempts WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
-    return row ? this.mapAttemptRow(row) : undefined;
+  async findAttemptById(id: string): Promise<QuizAttempt | undefined> {
+    if (typeof id !== 'string' || !id) return undefined;
+    const doc = await this.attemptsCol.findOne({ id }, { projection: { _id: 0 } });
+    return doc ?? undefined;
   }
 
-  addAttempt(attempt: QuizAttempt): QuizAttempt {
-    this.db
-      .prepare(
-        `INSERT INTO attempts (
-          id, quiz_id, quiz_title, subject, user_id, user_name, user_role,
-          score, max_score, percentage, correct_count, total_questions,
-          time_taken_seconds, completed_at, answers_json, results_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        attempt.id,
-        attempt.quizId,
-        attempt.quizTitle,
-        attempt.subject,
-        attempt.userId,
-        attempt.userName,
-        attempt.userRole,
-        attempt.score,
-        attempt.maxScore,
-        attempt.percentage,
-        attempt.correctCount,
-        attempt.totalQuestions,
-        attempt.timeTakenSeconds,
-        attempt.completedAt,
-        JSON.stringify(attempt.answers),
-        JSON.stringify(attempt.results ?? [])
-      );
+  async addAttempt(attempt: QuizAttempt): Promise<QuizAttempt> {
+    await this.attemptsCol.insertOne({ ...attempt });
     return attempt;
   }
 }
