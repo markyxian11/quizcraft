@@ -142,6 +142,13 @@ export default function App() {
           user={user}
           onClose={() => setProfileOpen(false)}
           onUpdated={(updatedUser) => setUser(updatedUser)}
+          onDeleted={() => {
+            setUser(null);
+            setPlayingQuizId(null);
+            setEditingQuizId(null);
+            setProfileOpen(false);
+            setActiveView('quizzes');
+          }}
         />
       )}
     </div>

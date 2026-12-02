@@ -614,6 +614,30 @@ async function startServer() {
   app.put('/api/auth/profile', requireAuth, handleUpdateProfile);
   app.patch('/api/auth/profile', requireAuth, handleUpdateProfile);
 
+  // Delete signed-in user account and clear session
+  async function handleDeleteAccount(req: express.Request, res: express.Response) {
+    const user = (req as express.Request & { authUser: StoredUser }).authUser;
+    const deleted = await store.deleteUserAccount(user.id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+    if (isHttps) {
+      res.setHeader(
+        'Set-Cookie',
+        `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`
+      );
+    } else {
+      res.clearCookie(SESSION_COOKIE, { path: '/' });
+    }
+    res.json({ ok: true });
+  }
+
+  app.delete('/api/auth/profile', requireAuth, handleDeleteAccount);
+  app.delete('/api/auth/account', requireAuth, handleDeleteAccount);
+
   // Quiz list
   app.get('/api/quizzes', requireAuth, async (req, res) => {
     const user = (req as express.Request & { authUser: StoredUser }).authUser;

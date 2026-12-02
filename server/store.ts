@@ -1157,6 +1157,28 @@ export class QuizCraftStore {
     return updated;
   }
 
+  async deleteUserAccount(userId: string): Promise<boolean> {
+    if (typeof userId !== 'string' || !userId) return false;
+    const result = await this.usersCol.deleteOne({ id: userId });
+    if (result.deletedCount === 0) return false;
+
+    const authoredQuizzes = await this.quizzesCol
+      .find({ authorId: userId }, { projection: { _id: 0, id: 1 } })
+      .toArray();
+    const authoredQuizIds = authoredQuizzes.map((q) => q.id);
+
+    await Promise.all([
+      this.quizzesCol.deleteMany({ authorId: userId }),
+      authoredQuizIds.length > 0
+        ? this.attemptsCol.deleteMany({
+            $or: [{ userId }, { quizId: { $in: authoredQuizIds } }],
+          })
+        : this.attemptsCol.deleteMany({ userId }),
+    ]);
+
+    return true;
+  }
+
   async getQuizzes(): Promise<StoredQuiz[]> {
     return this.quizzesCol
       .find({}, { projection: { _id: 0 } })

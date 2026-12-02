@@ -1,5 +1,13 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, KeyRound, Save, User as UserIcon, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  KeyRound,
+  Save,
+  Trash2,
+  User as UserIcon,
+  X,
+} from 'lucide-react';
 import { api } from '../lib/api.ts';
 import type { User } from '../types.ts';
 
@@ -7,14 +15,23 @@ interface ProfileModalProps {
   user: User;
   onClose: () => void;
   onUpdated: (updatedUser: User) => void;
+  onDeleted: () => void;
 }
 
-export function ProfileModal({ user, onClose, onUpdated }: ProfileModalProps) {
+export function ProfileModal({
+  user,
+  onClose,
+  onUpdated,
+  onDeleted,
+}: ProfileModalProps) {
   const [name, setName] = useState(user.name);
   const [email, setEmail] = useState(user.email);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
 
@@ -25,11 +42,11 @@ export function ProfileModal({ user, onClose, onUpdated }: ProfileModalProps) {
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !saving && !deleting) onClose();
     }
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onClose]);
+  }, [onClose, saving, deleting]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -71,17 +88,29 @@ export function ProfileModal({ user, onClose, onUpdated }: ProfileModalProps) {
     }
   }
 
+  async function handleDeleteAccount() {
+    setError(null);
+    setDeleting(true);
+    try {
+      await api.deleteAccount();
+      onDeleted();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete account.');
+      setDeleting(false);
+    }
+  }
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 px-4 py-6 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 px-4 py-6 backdrop-blur-xs overflow-y-auto"
       role="dialog"
       aria-modal="true"
       aria-labelledby="profile-modal-title"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && !saving && !deleting) onClose();
       }}
     >
-      <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white shadow-xl">
+      <div className="my-auto w-full max-w-lg rounded-2xl border border-slate-200 bg-white shadow-xl">
         <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-50 text-blue-600">
@@ -95,7 +124,7 @@ export function ProfileModal({ user, onClose, onUpdated }: ProfileModalProps) {
                 Account Details
               </h2>
               <p className="text-xs text-slate-500">
-                Update your profile details saved in MongoDB
+                Update or delete your account stored in MongoDB
               </p>
             </div>
           </div>
@@ -103,8 +132,9 @@ export function ProfileModal({ user, onClose, onUpdated }: ProfileModalProps) {
           <button
             type="button"
             onClick={onClose}
+            disabled={saving || deleting}
             aria-label="Close account details"
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors"
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-50 transition-colors"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -234,24 +264,97 @@ export function ProfileModal({ user, onClose, onUpdated }: ProfileModalProps) {
             </div>
           </div>
 
-          <div className="flex items-center justify-end gap-2.5 border-t border-slate-200 pt-4">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
-            >
-              Close
-            </button>
-            <button
-              type="submit"
-              disabled={saving}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60 transition-colors"
-            >
-              <Save className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{saving ? 'Saving...' : 'Save Changes'}</span>
-            </button>
+          <div className="flex items-center justify-between gap-3 border-t border-slate-200 pt-4">
+            {!confirmDeleteOpen ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmDeleteOpen(true);
+                  setDeleteConfirmText('');
+                  setError(null);
+                }}
+                disabled={saving || deleting}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-60 transition-colors"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Delete Account</span>
+              </button>
+            ) : (
+              <span />
+            )}
+
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={saving || deleting}
+                className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60 transition-colors"
+              >
+                Close
+              </button>
+              <button
+                type="submit"
+                disabled={saving || deleting}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60 transition-colors"
+              >
+                <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{saving ? 'Saving...' : 'Save Changes'}</span>
+              </button>
+            </div>
           </div>
         </form>
+
+        {confirmDeleteOpen && (
+          <div className="border-t border-red-200 bg-red-50/70 px-6 py-4 rounded-b-2xl">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
+              <div className="flex-1 space-y-2.5">
+                <div>
+                  <h3 className="text-xs font-bold text-red-900">
+                    Permanently delete your account?
+                  </h3>
+                  <p className="mt-0.5 text-xs leading-relaxed text-red-800">
+                    This removes your profile, authored quizzes, and quiz attempts from
+                    MongoDB. Type <span className="font-mono font-bold">DELETE</span> to
+                    confirm.
+                  </p>
+                </div>
+
+                <input
+                  type="text"
+                  value={deleteConfirmText}
+                  onChange={(e) => setDeleteConfirmText(e.target.value)}
+                  placeholder="Type DELETE to confirm"
+                  aria-label="Type DELETE to confirm account deletion"
+                  className="w-full rounded-lg border border-red-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-red-500 focus:outline-none focus:ring-2 focus:ring-red-500/15"
+                />
+
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmDeleteOpen(false);
+                      setDeleteConfirmText('');
+                    }}
+                    disabled={deleting}
+                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDeleteAccount}
+                    disabled={deleting || deleteConfirmText.trim().toUpperCase() !== 'DELETE'}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50 transition-colors"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{deleting ? 'Deleting...' : 'Permanently Delete'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

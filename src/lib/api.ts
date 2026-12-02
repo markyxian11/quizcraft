@@ -106,6 +106,13 @@ export const api = {
     return res.user;
   },
 
+  async deleteAccount(): Promise<void> {
+    await request<{ ok: boolean }>('/api/auth/profile', {
+      method: 'DELETE',
+    });
+    setStoredToken(null);
+  },
+
   async listQuizzes(params?: {
     subject?: string;
     search?: string;
