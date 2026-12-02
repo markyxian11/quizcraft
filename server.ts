@@ -20,6 +20,7 @@ import type {
 } from './src/types.ts';
 import {
   QuizCraftStore,
+  hashPassword,
   scoreQuizAnswers,
   verifyPassword,
   type StoredQuiz,
@@ -550,6 +551,68 @@ async function startServer() {
     const sanitized = users.map(sanitizeUser);
     res.json({ count: sanitized.length, users: sanitized });
   });
+
+  // Update signed-in user profile (name, email, optional password)
+  async function handleUpdateProfile(req: express.Request, res: express.Response) {
+    const user = (req as express.Request & { authUser: StoredUser }).authUser;
+    const { name, email, currentPassword, newPassword } = req.body ?? {};
+
+    if (name !== undefined && (typeof name !== 'string' || name.trim().length < 2 || name.trim().length > 80)) {
+      res.status(400).json({ error: 'Full name must be between 2 and 80 characters.' });
+      return;
+    }
+    if (
+      email !== undefined &&
+      (typeof email !== 'string' || !email.includes('@') || email.trim().length < 5 || email.trim().length > 120)
+    ) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+
+    const nextName = typeof name === 'string' ? name.trim() : user.name;
+    const nextEmail = typeof email === 'string' ? email.trim().toLowerCase() : user.email;
+
+    if (nextEmail !== user.email) {
+      const existing = await store.findUserByEmail(nextEmail);
+      if (existing && existing.id !== user.id) {
+        res.status(409).json({ error: 'Another account already uses this email address.' });
+        return;
+      }
+    }
+
+    let passwordUpdate: { passwordHash: string; passwordSalt: string } | undefined;
+    if (typeof newPassword === 'string' && newPassword.length > 0) {
+      if (newPassword.length < 6) {
+        res.status(400).json({ error: 'New password must be at least 6 characters.' });
+        return;
+      }
+      if (
+        typeof currentPassword !== 'string' ||
+        !verifyPassword(currentPassword, user.passwordHash, user.passwordSalt)
+      ) {
+        res.status(401).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+      const { hash, salt } = hashPassword(newPassword);
+      passwordUpdate = { passwordHash: hash, passwordSalt: salt };
+    }
+
+    const updated = await store.updateUserProfile(user.id, {
+      name: nextName,
+      email: nextEmail,
+      ...(passwordUpdate ?? {}),
+    });
+
+    if (!updated) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+
+    res.json({ user: sanitizeUser(updated) });
+  }
+
+  app.put('/api/auth/profile', requireAuth, handleUpdateProfile);
+  app.patch('/api/auth/profile', requireAuth, handleUpdateProfile);
 
   // Quiz list
   app.get('/api/quizzes', requireAuth, async (req, res) => {

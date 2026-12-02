@@ -823,6 +823,17 @@ function buildSeedData(): {
   return { users, quizzes, attempts };
 }
 
+function isLocalMongoUri(uri: string): boolean {
+  try {
+    const normalized = uri.replace(/^mongodb(\+srv)?:\/\//i, 'http://');
+    const parsed = new URL(normalized);
+    const host = parsed.hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  } catch {
+    return /^mongodb:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(uri);
+  }
+}
+
 export class QuizCraftStore {
   private client: MongoClient | null = null;
   private memoryServer: MongoMemoryServer | null = null;
@@ -833,10 +844,31 @@ export class QuizCraftStore {
   public modeLabel = 'MongoDB';
 
   async connect(): Promise<void> {
-    let uri = (process.env.MONGODB_URI ?? '').trim();
+    const configuredUri = (process.env.MONGODB_URI ?? '').trim();
     const dbName = (process.env.MONGODB_DB_NAME ?? 'quizcraft').trim() || 'quizcraft';
 
-    if (!uri) {
+    if (configuredUri) {
+      const localUri = isLocalMongoUri(configuredUri);
+      const candidateClient = new MongoClient(configuredUri, {
+        serverSelectionTimeoutMS: localUri ? 2500 : 10000,
+      });
+      try {
+        await candidateClient.connect();
+        await candidateClient.db(dbName).command({ ping: 1 });
+        this.client = candidateClient;
+        this.modeLabel = 'Configured MongoDB URI';
+      } catch (err) {
+        await candidateClient.close().catch(() => {});
+        if (!localUri) {
+          throw err;
+        }
+        console.warn(
+          'No MongoDB service reachable at localhost MONGODB_URI; starting embedded local MongoDB in ./data/mongodb.'
+        );
+      }
+    }
+
+    if (!this.client) {
       fs.mkdirSync(MONGO_DATA_DIR, { recursive: true });
       this.memoryServer = await MongoMemoryServer.create({
         instance: {
@@ -844,14 +876,12 @@ export class QuizCraftStore {
           storageEngine: 'wiredTiger',
         },
       });
-      uri = this.memoryServer.getUri();
+      const embeddedUri = this.memoryServer.getUri();
+      this.client = new MongoClient(embeddedUri);
+      await this.client.connect();
       this.modeLabel = 'Local MongoDB (WiredTiger persistent store)';
-    } else {
-      this.modeLabel = 'Configured MongoDB URI';
     }
 
-    this.client = new MongoClient(uri);
-    await this.client.connect();
     this.db = this.client.db(dbName);
 
     this.usersCol = this.db.collection<StoredUser>('users');
@@ -1074,6 +1104,57 @@ export class QuizCraftStore {
     };
     await this.usersCol.insertOne({ ...user });
     return user;
+  }
+
+  async updateUserProfile(
+    userId: string,
+    updates: {
+      name?: string;
+      email?: string;
+      passwordHash?: string;
+      passwordSalt?: string;
+    }
+  ): Promise<StoredUser | undefined> {
+    if (typeof userId !== 'string' || !userId) return undefined;
+    const setFields: Partial<StoredUser> = {};
+    if (typeof updates.name === 'string') {
+      setFields.name = updates.name.trim();
+    }
+    if (typeof updates.email === 'string') {
+      setFields.email = updates.email.trim().toLowerCase();
+    }
+    if (
+      typeof updates.passwordHash === 'string' &&
+      typeof updates.passwordSalt === 'string'
+    ) {
+      setFields.passwordHash = updates.passwordHash;
+      setFields.passwordSalt = updates.passwordSalt;
+    }
+    if (Object.keys(setFields).length === 0) {
+      return this.findUserById(userId);
+    }
+
+    const updated = await this.usersCol.findOneAndUpdate(
+      { id: userId },
+      { $set: setFields },
+      { returnDocument: 'after', projection: { _id: 0 } }
+    );
+    if (!updated) return undefined;
+
+    if (typeof setFields.name === 'string') {
+      await Promise.all([
+        this.quizzesCol.updateMany(
+          { authorId: userId },
+          { $set: { authorName: setFields.name } }
+        ),
+        this.attemptsCol.updateMany(
+          { userId },
+          { $set: { userName: setFields.name } }
+        ),
+      ]);
+    }
+
+    return updated;
   }
 
   async getQuizzes(): Promise<StoredQuiz[]> {

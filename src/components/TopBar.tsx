@@ -1,4 +1,4 @@
-import { LogOut } from 'lucide-react';
+import { LogOut, Pencil, UserCog } from 'lucide-react';
 import type { User } from '../types.ts';
 
 export type AppView = 'quizzes' | 'create' | 'leaderboard' | 'analytics';
@@ -7,10 +7,17 @@ interface TopBarProps {
   user: User;
   activeView: AppView;
   onNavigate: (view: AppView) => void;
+  onOpenProfile: () => void;
   onLogout: () => void;
 }
 
-export function TopBar({ user, activeView, onNavigate, onLogout }: TopBarProps) {
+export function TopBar({
+  user,
+  activeView,
+  onNavigate,
+  onOpenProfile,
+  onLogout,
+}: TopBarProps) {
   const navItems: { id: AppView; label: string }[] = [
     { id: 'quizzes', label: 'Quizzes' },
     { id: 'create', label: 'Create Quiz' },
@@ -80,14 +87,28 @@ export function TopBar({ user, activeView, onNavigate, onLogout }: TopBarProps) 
         </nav>
 
         {/* Zone 3: Account action */}
-        <div className="flex items-center gap-4 shrink-0">
-          <div className="hidden sm:flex items-center gap-2 text-xs text-slate-600 whitespace-nowrap">
+        <div className="flex items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenProfile}
+            title="Edit account details"
+            className="hidden sm:inline-flex items-center gap-2 rounded-lg border border-transparent px-2.5 py-1.5 text-xs text-slate-600 hover:border-slate-200 hover:bg-slate-50 transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+          >
             <span className="font-medium text-slate-900">{user.name}</span>
             <span aria-hidden="true" className="text-slate-300">
               ·
             </span>
             <span className="capitalize text-slate-500">{user.role}</span>
-          </div>
+            <Pencil className="h-3 w-3 text-slate-400" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={onOpenProfile}
+            aria-label="Edit account details"
+            className="inline-flex sm:hidden items-center justify-center rounded-lg border border-slate-200 bg-white p-2 text-slate-700 hover:bg-slate-50 transition-colors"
+          >
+            <UserCog className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
           <button
             type="button"
             onClick={onLogout}
