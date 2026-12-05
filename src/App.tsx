@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { AnalyticsView } from './components/AnalyticsView.tsx';
 import { AuthScreen } from './components/AuthScreen.tsx';
 import { LeaderboardView } from './components/LeaderboardView.tsx';
+import { ProfileModal } from './components/ProfileModal.tsx';
 import { QuizBuilder } from './components/QuizBuilder.tsx';
 import { QuizCatalog } from './components/QuizCatalog.tsx';
 import { QuizPlayer } from './components/QuizPlayer.tsx';
@@ -15,6 +16,7 @@ export default function App() {
   const [activeView, setActiveView] = useState<AppView>('quizzes');
   const [playingQuizId, setPlayingQuizId] = useState<string | null>(null);
   const [editingQuizId, setEditingQuizId] = useState<string | null>(null);
+  const [profileOpen, setProfileOpen] = useState(false);
   const [leaderboardQuizId, setLeaderboardQuizId] = useState<string | undefined>(
     undefined
   );
@@ -42,6 +44,7 @@ export default function App() {
     setUser(null);
     setPlayingQuizId(null);
     setEditingQuizId(null);
+    setProfileOpen(false);
     setActiveView('quizzes');
   }
 
@@ -79,6 +82,7 @@ export default function App() {
         user={user}
         activeView={activeView}
         onNavigate={handleNavigate}
+        onOpenProfile={() => setProfileOpen(true)}
         onLogout={handleLogout}
       />
 
@@ -132,6 +136,21 @@ export default function App() {
           />
         )}
       </main>
+
+      {profileOpen && (
+        <ProfileModal
+          user={user}
+          onClose={() => setProfileOpen(false)}
+          onUpdated={(updatedUser) => setUser(updatedUser)}
+          onDeleted={() => {
+            setUser(null);
+            setPlayingQuizId(null);
+            setEditingQuizId(null);
+            setProfileOpen(false);
+            setActiveView('quizzes');
+          }}
+        />
+      )}
     </div>
   );
 }

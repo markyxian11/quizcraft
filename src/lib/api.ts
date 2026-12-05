@@ -93,6 +93,26 @@ export const api = {
     setStoredToken(null);
   },
 
+  async updateProfile(input: {
+    name: string;
+    email: string;
+    currentPassword?: string;
+    newPassword?: string;
+  }): Promise<User> {
+    const res = await request<{ user: User }>('/api/auth/profile', {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    });
+    return res.user;
+  },
+
+  async deleteAccount(): Promise<void> {
+    await request<{ ok: boolean }>('/api/auth/profile', {
+      method: 'DELETE',
+    });
+    setStoredToken(null);
+  },
+
   async listQuizzes(params?: {
     subject?: string;
     search?: string;
